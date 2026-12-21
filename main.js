@@ -380,6 +380,67 @@ const NOTIF_ENDPOINT = BASE_URL + '/admin/notifications/dropdown-data';
 const SLA_CACHE_TTL_MS = 30000;
 const SLA_WARNING_PERCENT = 0.8;
 const ticketSlaCache = new Map();
+// Every request to the helpdesk gets a hard timeout. Without one, a stale
+// socket after sleep / Wi-Fi loss could hang a poll for ~5 minutes (Node's
+// default), and the renderer skips every poll while one is in flight — so
+// the bubble looked connected but silently stopped checking.
+const REQUEST_TIMEOUT_MS = 15000;
+// Backoff for automatic re-login when the session expires and sign-in keeps
+// failing (server hiccup, maintenance). Polling continues; we just don't
+// hammer /login (Laravel throttles after a handful of attempts).
+const RELOGIN_BACKOFF_MIN_MS = 30000;
+const RELOGIN_BACKOFF_MAX_MS = 10 * 60000;
+let reloginFailures = 0;
+let nextReloginAt = 0;
+
+async function fetchWithTimeout(url, options, timeoutMs) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs || REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, Object.assign({}, options, { signal: ac.signal }));
+    // Read the body inside the timeout too — a server can send headers and
+    // then stall the body.
+    const body = await response.text();
+    return { response, body };
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new Error('request timed out after ' + Math.round((timeoutMs || REQUEST_TIMEOUT_MS) / 1000) + 's');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ── Diagnostic log ──
+// Plain-text log in the userData folder so a "it didn't notify me" report
+// can be traced: every poll error, re-login, and every notification the
+// bubble actually announced (or skipped) is recorded with a timestamp.
+// Never contains passwords or cookies.
+const DIAG_MAX_BYTES = 1024 * 1024;
+function diagLogPath() {
+  return path.join(app.getPath('userData'), 'ghz-diagnostics.log');
+}
+function diagLog(message) {
+  try {
+    const file = diagLogPath();
+    try {
+      if (fs.statSync(file).size > DIAG_MAX_BYTES) {
+        fs.renameSync(file, file + '.1');
+      }
+    } catch (e) {}
+    fs.appendFileSync(file, new Date().toISOString() + ' ' + String(message).replace(/[\r\n]+/g, ' ') + '\n', 'utf8');
+  } catch (e) {}
+}
+ipcMain.on('ghz:diag-log', (e, message) => {
+  if (typeof message === 'string') diagLog('[bubble] ' + message.slice(0, 2000));
+});
+ipcMain.handle('ghz:open-diag-log', async () => {
+  const file = diagLogPath();
+  if (!fs.existsSync(file)) diagLog('log opened (empty)');
+  shell.showItemInFolder(file);
+  return { success: true, path: file };
+});
 
 function sessionFilePath() {
   return path.join(app.getPath('userData'), 'ghz-session.json');
@@ -570,8 +631,7 @@ function captureRotatedCookie(response, currentCookieString) {
 }
 
 async function doLogin(email, password) {
-  const getResp = await fetch(LOGIN_PAGE_URL, { method: 'GET' });
-  const html = await getResp.text();
+  const { response: getResp, body: html } = await fetchWithTimeout(LOGIN_PAGE_URL, { method: 'GET' });
   const tokenMatch = html.match(/name="_token"\s+value="([^"]+)"/) ||
                       html.match(/name="csrf-token"\s+content="([^"]+)"/);
 
@@ -583,7 +643,7 @@ async function doLogin(email, password) {
 
   const body = new URLSearchParams({ _token: token, email, password });
 
-  const postResp = await fetch(BASE_URL + '/login', {
+  const { response: postResp } = await fetchWithTimeout(BASE_URL + '/login', {
     method: 'POST',
     body,
     headers: {
@@ -610,7 +670,7 @@ async function doLogin(email, password) {
 }
 
 async function fetchNotifications(cookie) {
-  const response = await fetch(NOTIF_ENDPOINT, {
+  const { response, body } = await fetchWithTimeout(NOTIF_ENDPOINT, {
     method: 'GET',
     headers: {
       'Cookie': cookie,
@@ -619,7 +679,6 @@ async function fetchNotifications(cookie) {
     }
   });
   const code = response.status;
-  const body = await response.text();
   const rotatedCookie = captureRotatedCookie(response, cookie);
   return { code, body, rotatedCookie };
 }
@@ -797,10 +856,29 @@ async function getNotificationsInternal() {
     const email = session.email;
     const password = decryptMaybe(session.password);
     if (email && password) {
+      // With saved credentials we never sign the user out on our own: a
+      // failed re-login is usually transient (server error, maintenance,
+      // network blip). Previously two failures returned 401, which made the
+      // bubble stop polling for good until someone noticed the login form.
+      if (Date.now() < nextReloginAt) {
+        const waitS = Math.ceil((nextReloginAt - Date.now()) / 1000);
+        return { error: true, code: 503, message: 'sign-in failing — retrying in ' + waitS + 's' };
+      }
+      diagLog('session expired (HTTP ' + result.code + '), re-logging in');
       let recovered = false;
+      let lastMessage = '';
       for (let attempt = 0; attempt < 2 && !recovered; attempt++) {
-        const relogin = await doLogin(email, password);
-        if (!relogin.success) continue;
+        let relogin;
+        try {
+          relogin = await doLogin(email, password);
+        } catch (err) {
+          relogin = { success: false, message: err.message };
+        }
+        if (!relogin.success) {
+          lastMessage = relogin.message || 'unknown error';
+          diagLog('re-login attempt ' + (attempt + 1) + ' failed: ' + lastMessage);
+          continue;
+        }
         session.cookie = relogin.cookie;
         writeSession(session);
         result = await fetchNotifications(relogin.cookie);
@@ -810,11 +888,24 @@ async function getNotificationsInternal() {
           result = await fetchNotifications(result.rotatedCookie);
         }
         recovered = result.code !== 401 && result.code !== 419;
+        if (!recovered) {
+          lastMessage = 'still HTTP ' + result.code + ' after login';
+          diagLog('re-login attempt ' + (attempt + 1) + ' failed: ' + lastMessage);
+        }
       }
       if (!recovered) {
-        return { error: true, code: 401, message: 'Session expired, re-login failed' };
+        reloginFailures++;
+        const backoff = Math.min(RELOGIN_BACKOFF_MAX_MS, RELOGIN_BACKOFF_MIN_MS * Math.pow(2, reloginFailures - 1));
+        nextReloginAt = Date.now() + backoff;
+        diagLog('re-login failed ' + reloginFailures + 'x in a row; next try in ' + Math.round(backoff / 1000) + 's');
+        return { error: true, code: 503, message: 'sign-in failing — retrying in ' + Math.round(backoff / 1000) + 's' };
       }
+      if (reloginFailures) diagLog('re-login recovered after ' + reloginFailures + ' failed round(s)');
+      else diagLog('re-login succeeded');
+      reloginFailures = 0;
+      nextReloginAt = 0;
     } else {
+      diagLog('session expired (HTTP ' + result.code + ') and no saved credentials — signing out');
       delete session.cookie;
       writeSession(session);
       return { error: true, code: 401, message: 'Session expired, please log in again' };
@@ -822,8 +913,11 @@ async function getNotificationsInternal() {
   }
 
   if (result.code !== 200) {
+    diagLog('notifications endpoint returned HTTP ' + result.code);
     return { error: true, code: result.code };
   }
+  reloginFailures = 0;
+  nextReloginAt = 0;
 
   try {
     const data = JSON.parse(result.body);
@@ -847,6 +941,7 @@ async function getNotificationsInternal() {
     }
     return data;
   } catch (e) {
+    diagLog('invalid notifications response: ' + e.message + ' — body starts: ' + String(result.body || '').slice(0, 120));
     return { error: true, code: 500, message: 'Invalid response from server' };
   }
 }
@@ -877,10 +972,16 @@ ipcMain.handle('ghz:login', async (e, { email, password, remember }) => {
     delete session.password;
   }
   writeSession(session);
+  reloginFailures = 0;
+  nextReloginAt = 0;
+  diagLog('signed in manually (remember=' + !!remember + ')');
   return { success: true };
 });
 
 ipcMain.handle('ghz:logout', async () => {
+  diagLog('signed out by user');
+  reloginFailures = 0;
+  nextReloginAt = 0;
   writeSession({});
   return { success: true };
 });
@@ -889,6 +990,7 @@ ipcMain.handle('ghz:get-notifications', async () => {
   try {
     return await getNotificationsInternal();
   } catch (err) {
+    diagLog('poll network error: ' + err.message);
     return { error: true, code: 0, message: 'Network error: ' + err.message };
   }
 });

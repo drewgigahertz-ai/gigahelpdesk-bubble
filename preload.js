@@ -16,6 +16,8 @@ contextBridge.exposeInMainWorld('ghzAPI', {
   login: (email, password, remember) => ipcRenderer.invoke('ghz:login', { email, password, remember }),
   logout: () => ipcRenderer.invoke('ghz:logout'),
   getNotifications: () => ipcRenderer.invoke('ghz:get-notifications'),
+  diagLog: (message) => ipcRenderer.send('ghz:diag-log', String(message)),
+  openDiagLog: () => ipcRenderer.invoke('ghz:open-diag-log'),
   saveCustomSound: (name, data) => ipcRenderer.invoke('ghz:save-custom-sound', { name, data }),
   loadCustomSound: () => ipcRenderer.invoke('ghz:load-custom-sound'),
   renameCustomSound: (id, name) => ipcRenderer.invoke('ghz:rename-custom-sound', { id, name }),

@@ -497,6 +497,11 @@
       <span class="sd-val" id="pollVal">5s</span>
     </div>
     <div class="sd-row">
+      <span class="sd-lbl">Diagnostics log</span>
+      <span class="sd-val"></span>
+      <button class="icon-btn" onclick="window.ghzAPI.openDiagLog()" title="Show the diagnostics log file (for reporting missed notifications)">&#128196;</button>
+    </div>
+    <div class="sd-row">
       <span class="sd-lbl">SLA warning threshold</span>
       <span class="sd-val">80% elapsed</span>
     </div>
@@ -550,6 +555,16 @@ let acknowledgedIds = new Set(); // unread items the user has already looked at 
 let firstLoad = true;
 
 let pollTimer = null, pollInterval = 5000, isFetching = false;
+let fetchStartedAt = 0, pollSeq = 0;
+// A poll that hasn't come back in this long is abandoned so polling can
+// never freeze behind one stuck request (main.js also times requests out,
+// but a re-login + SLA lookups can legitimately chain several of them).
+const POLL_STALL_MS = 120000;
+function diag(msg) { try { window.ghzAPI.diagLog(msg); } catch (e) {} }
+function describeItem(it) {
+  return String(it.id) + ' [' + (it.type || normalizedNotifType(it) || '?') + '] ' +
+    String(it.ticket_number || it.title || '').slice(0, 60);
+}
 let audioCtx = null, isRingtoneMode = false;
 let alarmLoopTimers = {};
 let customAudioUrls = {};
@@ -1264,15 +1279,29 @@ function closeTicketView() {
 // ── Polling GigaHelpDesk via the main process ──
 
 function poll() {
-  document.getElementById('lastCheck').textContent = new Date().toLocaleTimeString();
   if (!loggedIn) { setConnStatus(false, 'not signed in'); return; }
-  if (isFetching) return;
+  if (isFetching) {
+    const stuckFor = Date.now() - fetchStartedAt;
+    if (stuckFor < POLL_STALL_MS) {
+      // Show it instead of pretending everything is fine.
+      if (stuckFor > Math.max(30000, pollInterval * 3)) {
+        setConnStatus(false, 'waiting on server (' + Math.round(stuckFor / 1000) + 's)…');
+      }
+      return;
+    }
+    diag('poll stalled ' + Math.round(stuckFor / 1000) + 's — abandoning it and polling again');
+  }
   isFetching = true;
+  fetchStartedAt = Date.now();
+  const seq = ++pollSeq;
 
   window.ghzAPI.getNotifications().then(data => {
+    if (seq !== pollSeq) return; // an abandoned poll finished late — ignore it
     isFetching = false;
+    document.getElementById('lastCheck').textContent = new Date().toLocaleTimeString();
     if (data && data.error) {
       if (data.code === 401) {
+        diag('signed out: ' + (data.message || 'HTTP 401'));
         loggedIn = false;
         stopAllAlarms();
         clearInterval(pollTimer); pollTimer = null;
@@ -1292,7 +1321,9 @@ function poll() {
     setConnStatus(true, 'connected');
     onData(data);
   }).catch(err => {
+    if (seq !== pollSeq) return;
     isFetching = false;
+    diag('poll IPC error: ' + (err && err.message));
     setConnStatus(false, 'connection error');
   });
 }
@@ -1308,14 +1339,33 @@ function onData(data) {
 
   const freshEvents = [];
   const freshUnread = [];
+  const skippedRead = [];
   notifItems.forEach(it => {
     if (!seenIds.has(it.id)) {
       seenIds.add(it.id);
       freshEvents.push(it);
-      if (!firstLoad && !it.is_read) freshUnread.push(it);
+      if (it.is_read) {
+        if (!firstLoad) skippedRead.push(it);
+      } else if (!firstLoad) {
+        freshUnread.push(it);
+      } else if (!dismissedIds.has(it.id) && !acknowledgedIds.has(it.id)) {
+        // First poll after launch / sign-in: still announce anything that is
+        // unread and the user has never looked at. Previously everything on
+        // the first poll was silently marked seen, so tickets that arrived
+        // while the app was closed or restarting never rang.
+        freshUnread.push(it);
+      }
     }
   });
   trimSeenIds();
+  if (firstLoad) {
+    diag('first poll: ' + notifItems.length + ' item(s), ' + freshUnread.length + ' unread & unacknowledged will be announced');
+  }
+  freshUnread.forEach(it => diag('announcing ' + describeItem(it)));
+  // A new notification that arrives already marked read (e.g. opened in the
+  // web portal first) is intentionally silent — log it so missed-alert
+  // reports can be told apart from real failures.
+  skippedRead.forEach(it => diag('new but already read on server, not announced: ' + describeItem(it)));
 
   // Reconcile each SLA alarm with the current ticket activity. A reply completes
   // only First Response; Resolution remains active until the ticket is resolved.
