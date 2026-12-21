@@ -154,6 +154,18 @@ function safeBubbleHome() {
   return { x: clamped.x, y: clamped.y, width: currentBubbleDiameter, height: currentBubbleDiameter };
 }
 
+// The panel and ticket modes set a 320x420 minimum size. Windows enforces
+// that even for programmatic setBounds(), so shrinking back to the circle
+// silently left the window at 320x420 — and since the bubble is drawn in the
+// window's top-right corner while its home sits near the screen's right
+// edge, the bubble ended up off-screen ("minimize makes the bubble vanish").
+// Clear the limits before every resize back to circle size.
+function clearSizeLimits() {
+  if (!win) return;
+  win.setMinimumSize(0, 0);
+  win.setMaximumSize(0, 0);
+}
+
 function reassertAlwaysOnTop() {
   if (!win) return;
   win.setAlwaysOnTop(true, 'screen-saver');
@@ -297,6 +309,7 @@ ipcMain.on('resize-bubble', (e, { visualSize }) => {
   if (!win) return;
   const diameter = diameterOf(Math.max(40, safeNum(visualSize, BUBBLE_VISUAL)));
   currentBubbleDiameter = diameter;
+  clearSizeLimits();
   const cur = win.getBounds();
   const rightEdge = cur.x + cur.width;
   const centerY = cur.y + cur.height / 2;
@@ -344,6 +357,7 @@ ipcMain.on('resize-panel', (e, { width, height }) => {
 ipcMain.on('collapse-bubble', () => {
   if (!win) return;
   detachTicketView();
+  clearSizeLimits();
   const target = safeBubbleHome();
   safeSetBounds(win, target);
   win.setResizable(false);
